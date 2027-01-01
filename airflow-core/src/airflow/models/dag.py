@@ -713,6 +713,44 @@ class DagModel(Base):
         return any_deactivated
 
     @classmethod
+    def _healthy_conditions(cls) -> tuple[ColumnElement[bool], ...]:
+        """Get the conditions on the health of a Dag that it must meet to get new runs."""
+        return (
+            cls.is_stale == expression.false(),
+            cls.has_import_errors == expression.false(),
+        )
+
+    @classmethod
+    def _needing_dagruns_select(
+        cls, asset_triggered_dag_ids: set[str], asset_gated_ready_dag_ids: set[str]
+    ) -> Select:
+        """
+        Get the select object to get the Dags that are due to create a new DagRun.
+
+        :param asset_triggered_dag_ids: Asset-triggered Dags whose asset condition is met.
+        :param asset_gated_ready_dag_ids: Asset-gated Dags whose asset condition is met.
+        :return: The select object.
+        """
+        time_due = cls.next_dagrun_create_after <= func.now()
+        # We limit so that _one_ scheduler doesn't try to do all the creation of dag runs
+        return (
+            select(cls)
+            .where(
+                cls.is_paused == expression.false(),
+                cls.is_draining == expression.false(),
+                *cls._healthy_conditions(),
+                cls.exceeds_max_non_backfill == expression.false(),
+                or_(
+                    cls.dag_id.in_(asset_triggered_dag_ids),
+                    and_(cls.dag_id.in_(asset_gated_ready_dag_ids), time_due),
+                    and_(cls.timetable_asset_gated == expression.false(), time_due),
+                ),
+            )
+            .order_by(cls.next_dagrun_create_after)
+            .limit(cls.NUM_DAGS_PER_DAGRUN_QUERY)
+        )
+
+    @classmethod
     def dags_needing_dagruns(cls, session: Session) -> tuple[Any, dict[str, datetime]]:
         """
         Return (and lock) a list of Dag objects that are due to create a new DagRun.
@@ -833,25 +871,7 @@ class DagModel(Base):
                     k: v for k, v in triggered_date_by_dag.items() if k not in exclusion_list
                 }
 
-        time_due = cls.next_dagrun_create_after <= func.now()
-        # We limit so that _one_ scheduler doesn't try to do all the creation of dag runs
-        query = (
-            select(cls)
-            .where(
-                cls.is_paused == expression.false(),
-                cls.is_draining == expression.false(),
-                cls.is_stale == expression.false(),
-                cls.has_import_errors == expression.false(),
-                cls.exceeds_max_non_backfill == expression.false(),
-                or_(
-                    cls.dag_id.in_(asset_triggered_dag_ids),
-                    and_(cls.dag_id.in_(asset_gated_ready_dag_ids), time_due),
-                    and_(cls.timetable_asset_gated == expression.false(), time_due),
-                ),
-            )
-            .order_by(cls.next_dagrun_create_after)
-            .limit(cls.NUM_DAGS_PER_DAGRUN_QUERY)
-        )
+        query = cls._needing_dagruns_select(asset_triggered_dag_ids, asset_gated_ready_dag_ids)
 
         return (
             session.scalars(with_row_locks(query, of=cls, session=session, skip_locked=True)),
